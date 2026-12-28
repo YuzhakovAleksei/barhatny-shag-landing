@@ -1,6 +1,7 @@
 import * as THREE from 'three';
 import { OrbitControls } from 'three/examples/jsm/controls/OrbitControls.js';
-import { buildStairModel } from './stairModels.js';
+import { HDRLoader } from 'three/examples/jsm/loaders/HDRLoader.js';
+import { loadStairModel } from './stairModels.js';
 
 export function initStair3DModal({ modalSelector, canvasSelector }) {
   const modal = document.querySelector(modalSelector);
@@ -19,9 +20,45 @@ export function initStair3DModal({ modalSelector, canvasSelector }) {
   let animationId = null;
   let isOpen = false;
   let autoRotate = true;
+  let envMapPromise = null;
+  let loadToken = 0;
 
   const defaultCameraPos = new THREE.Vector3(2.4, 1.85, 2.8);
   const defaultTarget = new THREE.Vector3(0, 0.95, 0);
+
+  function ensureEnvironment() {
+    if (envMapPromise) return envMapPromise;
+
+    const pmrem = new THREE.PMREMGenerator(renderer);
+    pmrem.compileEquirectangularShader();
+
+    envMapPromise = new Promise((resolve) => {
+    new HDRLoader().load(
+      './Apartment_Stairs.hdr',
+      (hdrTexture) => {
+        hdrTexture.mapping = THREE.EquirectangularReflectionMapping;
+        const envRT = pmrem.fromEquirectangular(hdrTexture);
+        hdrTexture.dispose();
+        pmrem.dispose();
+        resolve(envRT.texture);
+      },
+      undefined,
+      (err) => {
+        console.warn('Не удалось загрузить HDRI:', err);
+        pmrem.dispose();
+        resolve(null);
+      },
+    );
+    }).then((envTexture) => {
+      if (envTexture && scene) {
+        scene.environment = envTexture;
+        scene.environmentIntensity = 0.85;
+      }
+      return envTexture;
+    });
+
+    return envMapPromise;
+  }
 
   function ensureRenderer() {
     if (renderer) return;
@@ -33,6 +70,9 @@ export function initStair3DModal({ modalSelector, canvasSelector }) {
     });
     renderer.setPixelRatio(Math.min(window.devicePixelRatio || 1, 2));
     renderer.shadowMap.enabled = true;
+    renderer.outputColorSpace = THREE.SRGBColorSpace;
+    renderer.toneMapping = THREE.ACESFilmicToneMapping;
+    renderer.toneMappingExposure = 1.0;
 
     scene = new THREE.Scene();
     scene.background = new THREE.Color(0xf5f6f8);
@@ -47,16 +87,15 @@ export function initStair3DModal({ modalSelector, canvasSelector }) {
     controls.minDistance = 1.4;
     controls.maxDistance = 8;
 
-    // Если пользователь начал крутить руками — отключаем автоповорот, чтобы не мешать
     controls.addEventListener('start', () => {
       autoRotate = false;
       updateAutoRotateButton();
     });
 
-    const ambient = new THREE.HemisphereLight(0xffffff, 0xd8dce3, 1.15);
+    const ambient = new THREE.HemisphereLight(0xffffff, 0xd8dce3, 0.65);
     scene.add(ambient);
 
-    const dirLight = new THREE.DirectionalLight(0xffffff, 1.35);
+    const dirLight = new THREE.DirectionalLight(0xffffff, 0.9);
     dirLight.position.set(3.5, 5.5, 4);
     dirLight.castShadow = true;
     scene.add(dirLight);
@@ -67,6 +106,7 @@ export function initStair3DModal({ modalSelector, canvasSelector }) {
     pivotGroup = new THREE.Group();
     scene.add(pivotGroup);
 
+    ensureEnvironment();
     window.addEventListener('resize', resizeRenderer);
   }
 
@@ -93,28 +133,87 @@ export function initStair3DModal({ modalSelector, canvasSelector }) {
     controls.update();
   }
 
-  function setModel(type, label) {
-    ensureRenderer();
-    if (titleEl) titleEl.textContent = `3D-модель: ${label}`;
+  function fitCameraToObject(object) {
+    if (!camera || !controls || !object) return;
 
+    object.updateMatrixWorld(true);
+    const box = new THREE.Box3().setFromObject(object);
+    if (box.isEmpty()) {
+      resetCamera();
+      return;
+    }
+
+    const size = box.getSize(new THREE.Vector3());
+    const center = box.getCenter(new THREE.Vector3());
+    const maxDim = Math.max(size.x, size.y, size.z) || 1;
+
+    const fovRad = THREE.MathUtils.degToRad(camera.fov);
+    const fitHeightDistance = size.y / (2 * Math.tan(fovRad / 2));
+    const fitWidthDistance = size.x / (2 * Math.tan(fovRad / 2)) / Math.max(camera.aspect, 0.5);
+    const distance = Math.max(fitHeightDistance, fitWidthDistance, maxDim) * 1.25;
+
+    const direction = defaultCameraPos.clone().sub(defaultTarget).normalize();
+    camera.position.copy(center).addScaledVector(direction, distance);
+    camera.near = Math.max(0.05, distance / 100);
+    camera.far = Math.max(100, distance * 20);
+    camera.updateProjectionMatrix();
+
+    controls.target.copy(center);
+    controls.minDistance = maxDim * 0.4;
+    controls.maxDistance = maxDim * 6;
+    controls.update();
+  }
+
+
+  function replacePivotModel(model) {
     while (pivotGroup.children.length > 0) {
       pivotGroup.remove(pivotGroup.children[0]);
     }
-
-    const model = buildStairModel(type);
+    pivotGroup.rotation.y = 0;
     pivotGroup.add(model);
+  }
 
+  async function setModel(type, label) {
+    ensureRenderer();
+
+    const currentToken = ++loadToken;
+    if (titleEl) {
+      titleEl.textContent = `3D-модель: ${label}`;
+    }
+
+    // Очищаем сцену перед загрузкой нового .glb, чтобы не оставались старые меши
+    replacePivotModel(new THREE.Group());
     autoRotate = true;
     updateAutoRotateButton();
     resetCamera();
     resizeRenderer();
+
+    try {
+      const loadedModel = await loadStairModel(type);
+
+      // Модалку могли закрыть или уже переключить на другой тип лестницы
+      if (!isOpen || currentToken !== loadToken) return;
+
+      if (!loadedModel || !(loadedModel instanceof THREE.Object3D)) {
+        throw new Error(`Пустой или некорректный объект модели для типа "${type}"`);
+      }
+
+      replacePivotModel(loadedModel);
+      fitCameraToObject(loadedModel);
+      resizeRenderer();
+    } catch (err) {
+      if (!isOpen || currentToken !== loadToken) return;
+      console.error(`[modal3d] Ошибка загрузки 3D-модели (${type}):`, err);
+      replacePivotModel(new THREE.Group());
+    }
   }
+
+
 
   function renderLoop() {
     if (!isOpen) return;
     animationId = requestAnimationFrame(renderLoop);
 
-    // Медленное вращение вокруг вертикальной оси камеры (оси Y)
     if (autoRotate && pivotGroup) {
       pivotGroup.rotation.y += 0.005;
     }
@@ -135,6 +234,7 @@ export function initStair3DModal({ modalSelector, canvasSelector }) {
 
   function close() {
     isOpen = false;
+    loadToken += 1;
     modal.classList.remove('is-open');
     modal.setAttribute('aria-hidden', 'true');
     document.body.style.overflow = '';
@@ -146,9 +246,20 @@ export function initStair3DModal({ modalSelector, canvasSelector }) {
 
   document.querySelectorAll('[data-open-3d]').forEach((btn) => {
     btn.addEventListener('click', () => {
-      open(btn.dataset.open3d, btn.dataset.label || btn.dataset.open3d);
+      const rawType = btn.getAttribute('data-open-3d') || btn.dataset.open3d;
+      const type = rawType ? rawType.trim() : '';
+      const label = (btn.dataset.label || type || 'Модель').trim();
+
+      if (!type) {
+        console.error('[modal3d] Не задан тип модели на кнопке:', btn);
+        return;
+      }
+
+      open(type, label);
     });
   });
+
+
 
   if (autoRotateBtn) {
     autoRotateBtn.addEventListener('click', () => {
