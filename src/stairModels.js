@@ -12,6 +12,41 @@ const MODEL_PATHS = {
 const loader = new GLTFLoader();
 const modelCache = new Map();
 
+function normalizeAndCloneModel(sourceScene) {
+  const clone = sourceScene.clone(true);
+  clone.traverse((child) => {
+    if (child.isMesh) {
+      child.castShadow = true;
+      child.receiveShadow = true;
+    }
+  });
+
+  const wrapper = new THREE.Group();
+  wrapper.add(clone);
+
+  wrapper.updateMatrixWorld(true);
+  const box = new THREE.Box3().setFromObject(wrapper);
+  if (!box.isEmpty()) {
+    const size = box.getSize(new THREE.Vector3());
+    const maxDim = Math.max(size.x, size.y, size.z) || 1;
+    const targetSize = 2.4;
+    const scale = targetSize / maxDim;
+
+    clone.scale.setScalar(scale);
+    wrapper.updateMatrixWorld(true);
+
+    const scaledBox = new THREE.Box3().setFromObject(wrapper);
+    const center = scaledBox.getCenter(new THREE.Vector3());
+
+    // Центрируем по X и Z (ось вращения Y), а низ ставим на Y = 0
+    clone.position.x -= center.x;
+    clone.position.z -= center.z;
+    clone.position.y -= scaledBox.min.y;
+  }
+
+  return wrapper;
+}
+
 export function loadStairModel(type) {
   const path = MODEL_PATHS[type];
   if (!path) {
@@ -19,7 +54,7 @@ export function loadStairModel(type) {
   }
 
   if (modelCache.has(type)) {
-    return Promise.resolve(modelCache.get(type).clone(true));
+    return Promise.resolve(normalizeAndCloneModel(modelCache.get(type)));
   }
 
   return new Promise((resolve, reject) => {
@@ -27,7 +62,7 @@ export function loadStairModel(type) {
       path,
       (gltf) => {
         modelCache.set(type, gltf.scene);
-        resolve(gltf.scene.clone(true));
+        resolve(normalizeAndCloneModel(gltf.scene));
       },
       undefined,
       (err) => {
